@@ -1,0 +1,19 @@
+# Build
+/build/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Local sysroot (optional; use system libs or provide your own)
+third_party/sysroot/
+
+# IDE/editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
