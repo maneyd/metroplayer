@@ -21,6 +21,7 @@ std::optional<std::string> extractSearchContinuation(const nlohmann::json& body)
 std::vector<Track> extractPlaylistSongs(const nlohmann::json& body);
 std::optional<std::string> extractPlaylistTitle(const nlohmann::json& body);
 std::optional<std::string> extractPlaylistId(const std::string& input);
+std::optional<std::string> extractVideoId(const std::string& input);
 bool isRadioPlaylistId(const std::string& playlistId);
 
 std::optional<std::string> extractLyricsBrowseId(const nlohmann::json& nextBody);
@@ -42,6 +43,7 @@ public:
 
     nlohmann::json browse(const std::string& browseId);
     ImportedPlaylist importPlaylist(const std::string& url);
+    Track resolveVideo(const std::string& videoId);
 
     std::optional<std::string> fetchPlainLyrics(const std::string& videoId);
     CachedLyrics fetchLyrics(const std::string& videoId, const std::string& title, const std::string& artist);
@@ -50,6 +52,7 @@ private:
     nlohmann::json searchRequest(const std::string& query, const std::string& params);
     nlohmann::json continuationRequest(const std::string& continuation);
     nlohmann::json nextRequest(const std::string& videoId, const std::string& playlistId);
+    nlohmann::json playerRequest(const std::string& videoId);
 
     Http& http_;
     Visitor& visitor_;

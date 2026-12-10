@@ -116,6 +116,99 @@ bool tileVisible(const SDL_Rect& rect, const SDL_Rect& clip) {
     return SDL_HasIntersection(&rect, &clip) == SDL_TRUE;
 }
 
+// Byte offsets of every UTF-8 codepoint boundary in s (including 0 and size)
+std::vector<size_t> textBoundaries(const std::string& s) {
+    std::vector<size_t> bounds;
+    for (size_t i = 0; i < s.size();) {
+        bounds.push_back(i);
+        i = textedit_detail::nextBoundary(s, i);
+    }
+    bounds.push_back(s.size());
+    return bounds;
+}
+
+// Nearest caret boundary for a click relX px from the text start (scroll-aware)
+size_t caretByteFromX(const MetroFont& font, const std::string& text, float scrollPx, int relX) {
+    const int target = relX + static_cast<int>(scrollPx);
+    size_t best = 0;
+    int bestDist = 0x7fffffff;
+    for (const size_t b : textBoundaries(text)) {
+        const int dist = std::abs(font.width(text.substr(0, b)) - target);
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = b;
+        }
+    }
+    return best;
+}
+
+// Draws a single-line editable field: visible slice scrolls to keep the caret
+// on screen, selection is highlighted, caret is a steady 2px bar (no blink).
+void drawEditableText(SDL_Renderer* r, const MetroFont& font, const std::string& text,
+                      const TextEdit& editIn, bool focused, int x, int textY, int maxW,
+                      SDL_Color color, float& scrollPx) {
+    if (!focused || text.empty() || maxW <= 0) {
+        font.draw(r, font.fit(text, maxW), x, textY, color);
+        return;
+    }
+    TextEdit edit = editIn;
+    clamp(edit, text);
+    const auto bounds = textBoundaries(text);
+    std::vector<int> widths;
+    widths.reserve(bounds.size());
+    for (const size_t b : bounds) widths.push_back(font.width(text.substr(0, b)));
+    const int totalW = widths.back();
+
+    int caretIdx = 0;
+    for (size_t i = 0; i < bounds.size(); ++i) {
+        if (bounds[i] == edit.caret) caretIdx = static_cast<int>(i);
+    }
+    const int caretW = widths[static_cast<size_t>(caretIdx)];
+    scrollPx = std::clamp(scrollPx, 0.0f, static_cast<float>(std::max(0, totalW - maxW)));
+    if (caretW < scrollPx) scrollPx = static_cast<float>(caretW);
+    if (caretW > scrollPx + maxW) scrollPx = static_cast<float>(caretW - maxW);
+    scrollPx = std::clamp(scrollPx, 0.0f, static_cast<float>(std::max(0, totalW - maxW)));
+
+    int startIdx = 0;
+    while (startIdx < caretIdx && widths[static_cast<size_t>(startIdx) + 1] <= scrollPx) ++startIdx;
+    int endIdx = caretIdx;
+    while (endIdx + 1 < static_cast<int>(bounds.size()) &&
+           widths[static_cast<size_t>(endIdx) + 1] <= scrollPx + maxW) {
+        ++endIdx;
+    }
+
+    auto posOf = [&](int idx) {
+        return x + widths[static_cast<size_t>(idx)] - widths[static_cast<size_t>(startIdx)];
+    };
+    const size_t selB = selBegin(edit);
+    const size_t selE = selEnd(edit);
+    if (selE > selB) {
+        int selBIdx = startIdx;
+        int selEIdx = endIdx;
+        for (int i = startIdx; i <= endIdx; ++i) {
+            if (bounds[static_cast<size_t>(i)] == selB) selBIdx = i;
+            if (bounds[static_cast<size_t>(i)] == selE) selEIdx = i;
+        }
+        const std::string before = text.substr(bounds[static_cast<size_t>(startIdx)],
+                                               bounds[static_cast<size_t>(selBIdx)] - bounds[static_cast<size_t>(startIdx)]);
+        const std::string selected = text.substr(bounds[static_cast<size_t>(selBIdx)],
+                                                   bounds[static_cast<size_t>(selEIdx)] - bounds[static_cast<size_t>(selBIdx)]);
+        const std::string after = text.substr(bounds[static_cast<size_t>(selEIdx)],
+                                                bounds[static_cast<size_t>(endIdx)] - bounds[static_cast<size_t>(selEIdx)]);
+        font.draw(r, before, x, textY, color);
+        if (!selected.empty()) {
+            fillRect(r, {posOf(selBIdx), textY, posOf(selEIdx) - posOf(selBIdx), font.height()}, kCyan);
+            font.draw(r, selected, posOf(selBIdx), textY, kBlack);
+        }
+        font.draw(r, after, posOf(selEIdx), textY, color);
+    } else {
+        font.draw(r, text.substr(bounds[static_cast<size_t>(startIdx)],
+                                 bounds[static_cast<size_t>(endIdx)] - bounds[static_cast<size_t>(startIdx)]),
+                  x, textY, color);
+    }
+    fillRect(r, {posOf(caretIdx), textY, 2, font.height()}, kCyan);
+}
+
 // 8.5s cycle matching @keyframes liveTileFlip
 float liveTileFlipFactor(Uint32 ticksMs, Uint32 phaseOffsetMs = 0) {
     const Uint32 period = 8500;
@@ -1198,12 +1291,12 @@ void renderSearchPage(SDL_Renderer* r, const MetroFonts& fonts, AlbumArtCache& a
     const int inputTextY = fonts.body17.opticalCenterY(inputBox.y, inputBox.h);
 
     if (state.searchQuery.empty()) {
-        const std::string ph = state.searchFocused && state.cursorVisible ? "|" : "Search songs or YouTube...";
+        const std::string ph = state.searchFocused ? "|" : "Search songs or YouTube...";
         fonts.body17.draw(r, fonts.body17.fit(ph, textMaxW), inputBox.x + 16, inputTextY,
-                          state.searchFocused ? kWhite : kWhite45);
+                          state.searchFocused ? kCyan : kWhite60);
     } else {
-        std::string disp = state.searchQuery + (state.searchFocused && state.cursorVisible ? "|" : "");
-        fonts.body17.draw(r, fonts.body17.fit(disp, textMaxW), inputBox.x + 16, inputTextY, kWhite);
+        drawEditableText(r, fonts.body17, state.searchQuery, state.searchEdit, state.searchFocused,
+                         inputBox.x + 16, inputTextY, textMaxW, kWhite, state.searchTextScrollPx);
     }
 
     if (!state.searchQuery.empty()) {
@@ -1211,6 +1304,8 @@ void renderSearchPage(SDL_Renderer* r, const MetroFonts& fonts, AlbumArtCache& a
         drawCloseIcon(r, {clrRect.x + 9, clrRect.y + 9, 14, 14}, kWhite75, 1.8f);
         registerHit(state, clrRect, nullptr, "search_clear", false, [&state]() {
             state.searchQuery.clear();
+            setEnd(state.searchEdit, state.searchQuery);
+            state.searchTextScrollPx = 0.0f;
             state.searchScroll = 0.0f;
             if (state.searchService) state.searchService->clear();
         });
@@ -1226,9 +1321,15 @@ void renderSearchPage(SDL_Renderer* r, const MetroFonts& fonts, AlbumArtCache& a
         }
     });
     const int focusEndX = state.searchQuery.empty() ? searchIconX : clearBtnX;
-    registerHit(state, {inputBox.x, inputBox.y, focusEndX - inputBox.x, inputBox.h}, nullptr, "search_focus", false, [&state]() {
+    registerHit(state, {inputBox.x, inputBox.y, focusEndX - inputBox.x, inputBox.h}, nullptr, "search_focus", false,
+                [&state, &fonts, inputBox]() {
         state.searchFocused = true;
         SDL_StartTextInput();
+        if (!state.searchQuery.empty()) {
+            const int relX = state.curX - (inputBox.x + 16);
+            state.searchEdit.caret = state.searchEdit.anchor =
+                caretByteFromX(fonts.body17, state.searchQuery, state.searchTextScrollPx, relX);
+        }
     });
 
     y += 66;
@@ -1281,6 +1382,8 @@ void renderSearchPage(SDL_Renderer* r, const MetroFonts& fonts, AlbumArtCache& a
             const std::string q = queries[i];
             registerHit(state, tile, &scrollRect, tag, true, [&state, q]() {
                 state.searchQuery = q;
+                setEnd(state.searchEdit, state.searchQuery);
+                state.searchTextScrollPx = 0.0f;
                 state.searchTab = SearchTab::Songs;
                 state.searchScroll = 0.0f;
                 if (state.searchService) state.searchService->submit(q);
@@ -1321,13 +1424,22 @@ void renderSearchPage(SDL_Renderer* r, const MetroFonts& fonts, AlbumArtCache& a
             appendUnique(localPool);
             appendUnique(state.catalogTracks);
         } else {
-            // Instant local matches + remote YouTube results
+            // Pinned track resolved from an imported single-song URL comes first
+            if (state.searchPinnedTrack && state.searchPinnedQuery == state.searchQuery) {
+                const Track& pinned = *state.searchPinnedTrack;
+                if (!pinned.id.empty() && seen.insert(pinned.id).second) combined.push_back(pinned);
+            }
+            // Instant local + catalog matches, then remote YouTube results
             const std::string qLow = toLowerAscii(state.searchQuery);
+            auto matchesQuery = [&](const Track& t) {
+                return toLowerAscii(t.title).find(qLow) != std::string::npos ||
+                       toLowerAscii(t.artist).find(qLow) != std::string::npos;
+            };
             for (const auto& t : localPool) {
-                if (toLowerAscii(t.title).find(qLow) != std::string::npos ||
-                    toLowerAscii(t.artist).find(qLow) != std::string::npos) {
-                    if (seen.insert(t.id).second) combined.push_back(t);
-                }
+                if (matchesQuery(t) && seen.insert(t.id).second) combined.push_back(t);
+            }
+            for (const auto& t : state.catalogTracks) {
+                if (!t.id.empty() && matchesQuery(t) && seen.insert(t.id).second) combined.push_back(t);
             }
             appendUnique(searchState.songs);
         }
@@ -1955,7 +2067,7 @@ void renderMetroModal(SDL_Renderer* r, const MetroFonts& fonts, PlayerController
     std::string subtitle = "create a sharp-edged metro live tile playlist";
     if (state.modal == ModalKind::ImportUrl) {
         title = "import url";
-        subtitle = "paste a youtube playlist link to generate a live tile";
+        subtitle = "paste a youtube song or playlist link";
     } else if (state.modal == ModalKind::AddToPlaylist) {
         title = "add to playlist";
         subtitle = "select destination playlist tile";
@@ -1970,21 +2082,24 @@ void renderMetroModal(SDL_Renderer* r, const MetroFonts& fonts, PlayerController
         drawRectOutline(r, input, 2, kWhite);
 
         const int inTextY = fonts.reg14.opticalCenterY(input.y, input.h);
-        const std::string placeholder = (state.modal == ModalKind::NewPlaylist)
-                                            ? "playlist title..."
-                                            : "https://youtube.com/playlist?list=...";
         if (state.modalInput.empty()) {
-            fonts.reg14.draw(r, state.cursorVisible ? "|" : placeholder, input.x + 12, inTextY,
-                             state.cursorVisible ? kWhite : kWhite55);
+            fonts.reg14.draw(r, "|", input.x + 12, inTextY, kCyan);
         } else {
-            const std::string disp = state.modalInput + (state.cursorVisible ? "|" : "");
-            fonts.reg14.draw(r, fonts.reg14.fit(disp, input.w - 24), input.x + 12, inTextY, kWhite);
+            drawEditableText(r, fonts.reg14, state.modalInput, state.modalEdit, true,
+                             input.x + 12, inTextY, input.w - 24, kWhite, state.modalTextScrollPx);
         }
+        registerHit(state, input, nullptr, "modal_input", false, [&state, &fonts, input]() {
+            if (!state.modalInput.empty()) {
+                const int relX = state.curX - (input.x + 12);
+                state.modalEdit.caret = state.modalEdit.anchor =
+                    caretByteFromX(fonts.reg14, state.modalInput, state.modalTextScrollPx, relX);
+            }
+        });
 
         if (!state.modalError.empty()) {
             fonts.semi11.draw(r, fonts.semi11.fit(state.modalError, box.w - 40), box.x + 20, box.y + 122, kCrimson);
         } else if (state.modalImporting) {
-            fonts.semi11.draw(r, "IMPORTING YOUTUBE PLAYLIST...", box.x + 20, box.y + 122, kAmber);
+            fonts.semi11.draw(r, "RESOLVING YOUTUBE LINK...", box.x + 20, box.y + 122, kAmber);
         }
 
         const int btnW = (box.w - 52) / 2;
@@ -1995,7 +2110,7 @@ void renderMetroModal(SDL_Renderer* r, const MetroFonts& fonts, PlayerController
         const SDL_Color okFg = (state.modal == ModalKind::NewPlaylist) ? kWhite : kBlack;
         fillRect(r, okBtn, okBg);
         const std::string okLabel = (state.modal == ModalKind::NewPlaylist) ? "create"
-                                    : (state.modalImporting ? "importing..." : "import");
+                                    : (state.modalImporting ? "resolving..." : "import");
         fonts.semi14.draw(r, okLabel, okBtn.x + (okBtn.w - fonts.semi14.width(okLabel)) / 2,
                           fonts.semi14.opticalCenterY(okBtn.y, okBtn.h), okFg);
 
@@ -2025,10 +2140,10 @@ void renderMetroModal(SDL_Renderer* r, const MetroFonts& fonts, PlayerController
                 SDL_StopTextInput();
             } else if (state.modal == ModalKind::ImportUrl && !state.modalImporting) {
                 if (state.modalInput.empty()) {
-                    state.modalError = "Paste a YouTube playlist URL";
+                    state.modalError = "Paste a YouTube song or playlist link";
                     return;
                 }
-                startPlaylistImport(controller, state, state.modalInput);
+                startUrlImport(controller, state, state.modalInput);
             }
         });
         registerHit(state, cancelBtn, nullptr, "modal_cancel", false, [&state]() {
@@ -2402,30 +2517,81 @@ void ensureLyricsLoaded(PlayerController& controller, MetroUiState& state, const
     });
 }
 
-void startPlaylistImport(PlayerController& controller, MetroUiState& state, const std::string& url) {
+void startUrlImport(PlayerController& controller, MetroUiState& state, const std::string& url) {
     state.modalError.clear();
+
+    const size_t first = url.find_first_not_of(" \t\r\n");
+    const size_t last = url.find_last_not_of(" \t\r\n");
+    const std::string trimmed = first == std::string::npos ? std::string() : url.substr(first, last - first + 1);
+    const auto videoId = extractVideoId(trimmed);
+    const bool bareVideoId = videoId.has_value() && trimmed.size() == 11 && *videoId == trimmed;
+    const bool isPlaylist = extractPlaylistId(trimmed).has_value() && !bareVideoId;
+
+    if (!isPlaylist && !videoId.has_value()) {
+        state.modalError = "That doesn't look like a YouTube song or playlist link";
+        return;
+    }
+
     if (state.demoMode) {
-        Playlist pl;
-        pl.id = "pl:" + std::to_string(SDL_GetTicks());
-        pl.name = "YT OUTRUN MIX";
-        for (size_t i = 0; i < std::min<size_t>(4, state.localTracks.size()); ++i) {
-            pl.trackIds.push_back(state.localTracks[i].id);
+        if (isPlaylist) {
+            Playlist pl;
+            pl.id = "pl:" + std::to_string(SDL_GetTicks());
+            pl.name = "YT OUTRUN MIX";
+            for (size_t i = 0; i < std::min<size_t>(4, state.localTracks.size()); ++i) {
+                pl.trackIds.push_back(state.localTracks[i].id);
+            }
+            state.playlists.insert(state.playlists.begin(), pl);
+            state.modal = ModalKind::None;
+            SDL_StopTextInput();
+            return;
         }
-        state.playlists.insert(state.playlists.begin(), pl);
-        state.modal = ModalKind::None;
-        SDL_StopTextInput();
+        state.modalImporting = true;
+        state.importFuture = std::async(std::launch::async, [videoId]() {
+            UrlImportOutcome out;
+            out.ok = true;
+            out.isTrack = true;
+            out.track.source = TrackSource::YouTube;
+            out.track.videoId = videoId.value_or("");
+            out.track.id = trackIdForVideo(out.track.videoId);
+            out.track.title = "Demo YouTube Song";
+            out.track.artist = "Demo Artist";
+            out.track.durationMs = 187000;
+            out.track.durationText = prettyDuration(out.track.durationMs);
+            return out;
+        });
         return;
     }
 
     state.modalImporting = true;
-    state.importFuture = std::async(std::launch::async, [&controller, url]() {
-        try {
-            const Playlist pl = controller.importPlaylistFromUrl(url);
-            return std::make_pair(true, pl.name);
-        } catch (const std::exception& e) {
-            return std::make_pair(false, std::string(e.what()));
-        }
-    });
+    if (isPlaylist) {
+        state.importFuture = std::async(std::launch::async, [&controller, url]() {
+            UrlImportOutcome out;
+            try {
+                const Playlist pl = controller.importPlaylistFromUrl(url);
+                out.ok = true;
+                out.isTrack = false;
+                out.message = pl.name;
+            } catch (const std::exception& e) {
+                out.ok = false;
+                out.message = e.what();
+            }
+            return out;
+        });
+    } else {
+        state.importFuture = std::async(std::launch::async, [&controller, url]() {
+            UrlImportOutcome out;
+            try {
+                out.track = controller.resolveSongFromUrl(url);
+                out.ok = true;
+                out.isTrack = true;
+            } catch (const std::exception& e) {
+                out.ok = false;
+                out.isTrack = true;
+                out.message = e.what();
+            }
+            return out;
+        });
+    }
 }
 
 void openTrackContextBlade(MetroUiState& state, const Track& track, ContextMode mode,
@@ -2444,6 +2610,8 @@ void openPlaylistContextBlade(MetroUiState& state, const Playlist& playlist) {
 void openNewPlaylistModal(MetroUiState& state) {
     state.modal = ModalKind::NewPlaylist;
     state.modalInput.clear();
+    setEnd(state.modalEdit, state.modalInput);
+    state.modalTextScrollPx = 0.0f;
     state.modalError.clear();
     state.modalImporting = false;
     SDL_StartTextInput();
@@ -2452,6 +2620,8 @@ void openNewPlaylistModal(MetroUiState& state) {
 void openImportUrlModal(MetroUiState& state) {
     state.modal = ModalKind::ImportUrl;
     state.modalInput.clear();
+    setEnd(state.modalEdit, state.modalInput);
+    state.modalTextScrollPx = 0.0f;
     state.modalError.clear();
     state.modalImporting = false;
     SDL_StartTextInput();

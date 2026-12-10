@@ -78,6 +78,7 @@ public:
     std::vector<Playlist> playlists() const;
     Playlist createPlaylist(const std::string& name);
     Playlist importPlaylistFromUrl(const std::string& url);
+    Track resolveSongFromUrl(const std::string& url);
     void addToPlaylist(const std::string& playlistId, const std::string& trackId);
     void removeFromPlaylist(const std::string& playlistId, const std::string& trackId);
     void deletePlaylist(const std::string& playlistId);

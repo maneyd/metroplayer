@@ -442,6 +442,45 @@ bool isRadioPlaylistId(const std::string& playlistId) {
     return playlistId.rfind("RD", 0) == 0;
 }
 
+std::optional<std::string> extractVideoId(const std::string& input) {
+    const std::string trimmed = trim(input);
+    if (trimmed.empty()) return std::nullopt;
+
+    auto isIdChar = [](char c) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return std::isalnum(u) || c == '-' || c == '_';
+    };
+    auto validEmbedded = [&](const std::string& id) {
+        if (id.size() < 6 || id.size() > 20) return false;
+        return std::all_of(id.begin(), id.end(), isIdChar);
+    };
+    auto takeId = [&](size_t begin) -> std::optional<std::string> {
+        size_t end = begin;
+        while (end < trimmed.size() && isIdChar(trimmed[end])) ++end;
+        std::string id = trimmed.substr(begin, end - begin);
+        if (!validEmbedded(id)) return std::nullopt;
+        return id;
+    };
+
+    if (trimmed.rfind("yt:", 0) == 0) return takeId(3);
+
+    for (const char* marker : {"youtu.be/", "/shorts/", "/live/", "/embed/"}) {
+        if (const size_t pos = trimmed.find(marker); pos != std::string::npos) {
+            return takeId(pos + std::string(marker).size());
+        }
+    }
+    for (const char* marker : {"?v=", "&v="}) {
+        if (const size_t pos = trimmed.find(marker); pos != std::string::npos) {
+            return takeId(pos + std::string(marker).size());
+        }
+    }
+    // Bare 11-char video ID (bare playlist IDs are longer/prefixed)
+    if (trimmed.size() == 11 && std::all_of(trimmed.begin(), trimmed.end(), isIdChar)) {
+        return trimmed;
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string> extractLyricsBrowseId(const nlohmann::json& nextBody) {
     const auto* contents = findKey(nextBody, "contents");
     if (!contents) return std::nullopt;
@@ -585,6 +624,28 @@ nlohmann::json InnerTube::nextRequest(const std::string& videoId, const std::str
     return parsed;
 }
 
+nlohmann::json InnerTube::playerRequest(const std::string& videoId) {
+    const std::string url = std::string("https://music.youtube.com/youtubei/v1/player?key=") + kApiKey + "&prettyPrint=false";
+    nlohmann::json body;
+    body["context"]["client"]["clientName"] = "WEB_REMIX";
+    body["context"]["client"]["clientVersion"] = kClientVersion;
+    body["videoId"] = videoId;
+
+    const auto response = http_.post(url, body.dump(), innerTubeHeaders(), kUserAgent);
+    if (response.status < 200 || response.status >= 300) {
+        throw std::runtime_error("InnerTube player failed with HTTP " + std::to_string(response.status));
+    }
+    nlohmann::json parsed;
+    try {
+        parsed = nlohmann::json::parse(response.body);
+    } catch (const nlohmann::json::exception&) {
+        throw std::runtime_error("InnerTube player returned invalid JSON");
+    }
+    const auto visitor = stringValue(parsed.value("responseContext", nlohmann::json::object()), "visitorData");
+    if (!visitor.empty()) visitor_.seed(visitor);
+    return parsed;
+}
+
 nlohmann::json InnerTube::browse(const std::string& browseId) {
     const std::string url = std::string("https://music.youtube.com/youtubei/v1/browse?key=") + kApiKey + "&prettyPrint=false";
     nlohmann::json body;
@@ -627,6 +688,53 @@ ImportedPlaylist InnerTube::importPlaylist(const std::string& url) {
     }
     const std::string title = extractPlaylistTitle(response).value_or("Imported Playlist");
     return {title.empty() ? "Imported Playlist" : title, std::move(tracks)};
+}
+
+Track InnerTube::resolveVideo(const std::string& videoId) {
+    if (videoId.empty()) throw std::runtime_error("No video ID to resolve.");
+    const nlohmann::json response = playerRequest(videoId);
+    const nlohmann::json details = response.value("videoDetails", nlohmann::json::object());
+    const std::string title = stringValue(details, "title");
+    if (title.empty()) {
+        const std::string reason =
+            stringValue(response.value("playabilityStatus", nlohmann::json::object()), "reason");
+        throw std::runtime_error(reason.empty() ? "That YouTube video is unavailable."
+                                                : "That YouTube video is unavailable: " + reason);
+    }
+
+    std::string thumbnail;
+    if (const auto* thumbs = findKey(details, "thumbnail")) {
+        if (const auto* list = findKey(*thumbs, "thumbnails")) {
+            if (list->is_array() && !list->empty()) {
+                thumbnail = upscaleThumbnailUrl(stringValue(list->back(), "url"));
+            }
+        }
+    }
+
+    int64_t durationMs = 0;
+    const auto lenIt = details.find("lengthSeconds");
+    if (lenIt != details.end()) {
+        try {
+            durationMs = static_cast<int64_t>(std::stoll(lenIt->is_string() ? lenIt->get<std::string>()
+                                                                             : std::to_string(lenIt->get<int64_t>()))) *
+                         1000;
+        } catch (...) {
+            durationMs = 0;
+        }
+    }
+
+    Track track;
+    track.source = TrackSource::YouTube;
+    track.id = trackIdForVideo(videoId);
+    track.videoId = videoId;
+    track.title = title;
+    track.artist = stringValue(details, "author");
+    if (track.artist.empty()) track.artist = "Unknown Artist";
+    track.durationMs = durationMs;
+    track.durationText = prettyDuration(durationMs);
+    track.location = thumbnail;
+    track.thumbnailUrl = thumbnail;
+    return track;
 }
 
 std::optional<std::string> InnerTube::fetchPlainLyrics(const std::string& videoId) {

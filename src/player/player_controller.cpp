@@ -53,9 +53,7 @@ bool contains(const std::string& value, const std::string& needle) {
 
 bool looksLikeReference(const std::string& value) {
     if (value.rfind("local:", 0) == 0 || value.rfind("yt:", 0) == 0) return true;
-    if (contains(value, "youtu.be/") || contains(value, "v=")) return true;
-    if (value.size() != 11) return false;
-    return std::none_of(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c); });
+    return extractVideoId(value).has_value();
 }
 
 void appendUniqueTracks(std::vector<Track>& target, const std::vector<Track>& source,
@@ -616,6 +614,32 @@ Playlist PlayerController::importPlaylistFromUrl(const std::string& url) {
     return store_.createPlaylist(imported.title, ids);
 }
 
+Track PlayerController::resolveSongFromUrl(const std::string& url) {
+    const auto videoId = extractVideoId(url);
+    if (!videoId) throw std::runtime_error("That doesn't look like a YouTube song link.");
+
+    if (auto known = store_.track(trackIdForVideo(*videoId))) return *known;
+
+    Track track;
+    try {
+        Http http;
+        Visitor visitor(paths_, http);
+        InnerTube tube(http, visitor);
+        track = tube.resolveVideo(*videoId);
+    } catch (const std::exception&) {
+        // Metadata lookup failed; fall back to a minimal track so the song can
+        // still be displayed and played (stream resolution happens at play time).
+        track.source = TrackSource::YouTube;
+        track.id = trackIdForVideo(*videoId);
+        track.videoId = *videoId;
+        track.title = *videoId;
+        track.artist = "YouTube";
+        track.durationText = prettyDuration(0);
+    }
+    store_.remember(track);
+    return track;
+}
+
 void PlayerController::addToPlaylist(const std::string& playlistId, const std::string& trackId) {
     store_.addToPlaylist(playlistId, trackId);
 }
@@ -1087,20 +1111,12 @@ std::optional<Track> PlayerController::resolveTrack(const std::string& reference
         if (!tracks.empty()) return tracks.front();
     }
 
-    std::string videoId;
-    if (reference.rfind("yt:", 0) == 0) videoId = reference.substr(3);
-    else if (contains(reference, "youtu.be/")) videoId = reference.substr(reference.find("youtu.be/") + 9);
-    else if (contains(reference, "v=")) videoId = reference.substr(reference.find("v=") + 2);
-    else if (reference.size() == 11) videoId = reference;
-
-    if (!videoId.empty()) {
-        const auto question = videoId.find('?');
-        if (question != std::string::npos) videoId.erase(question);
+    if (const auto videoId = extractVideoId(reference)) {
         Track track;
         track.source = TrackSource::YouTube;
-        track.id = trackIdForVideo(videoId);
-        track.videoId = videoId;
-        track.title = videoId;
+        track.id = trackIdForVideo(*videoId);
+        track.videoId = *videoId;
+        track.title = *videoId;
         track.artist = "YouTube";
         return track;
     }

@@ -17,6 +17,7 @@
 #include "player/player_controller.hpp"
 #include "storage/library_store.hpp"
 #include "ui/art_decode.hpp"
+#include "ui/text_edit.hpp"
 #include "youtube/innertube.hpp"
 
 namespace {
@@ -190,6 +191,7 @@ nlohmann::json browseLyricsFixture() {
 
 int main() {
     using namespace resona;
+    using namespace resona::ui::metro;
 
     check(parseDurationMs("3:21") == 201000, "parseDurationMs m:ss");
     check(parseDurationMs("1:02:03") == 3723000, "parseDurationMs h:mm:ss");
@@ -238,6 +240,68 @@ int main() {
           "isRadioPlaylistId distinguishes mixes");
     check(extractPlaylistId("PL_BARE_ID_123456") == "PL_BARE_ID_123456", "extractPlaylistId bare id");
     check(!extractPlaylistId("bad").has_value(), "extractPlaylistId rejects invalid short input");
+
+    // Single-song video ID extraction
+    check(extractVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ",
+          "extractVideoId watch URL");
+    check(extractVideoId("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ") == "dQw4w9WgXcQ",
+          "extractVideoId music watch with list");
+    check(extractVideoId("https://youtu.be/dQw4w9WgXcQ?si=abc123") == "dQw4w9WgXcQ", "extractVideoId youtu.be");
+    check(extractVideoId("https://www.youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ", "extractVideoId shorts");
+    check(extractVideoId("https://www.youtube.com/live/dQw4w9WgXcQ?feature=share") == "dQw4w9WgXcQ",
+          "extractVideoId live");
+    check(extractVideoId("yt:dQw4w9WgXcQ") == "dQw4w9WgXcQ", "extractVideoId yt reference");
+    check(extractVideoId("dQw4w9WgXcQ") == "dQw4w9WgXcQ", "extractVideoId bare id");
+    check(!extractVideoId("https://youtube.com/playlist?list=PL_OUTRUN_84").has_value(),
+          "extractVideoId rejects playlist URL");
+    check(!extractVideoId("just some search words").has_value(), "extractVideoId rejects plain text");
+    check(!extractVideoId("").has_value(), "extractVideoId rejects empty");
+
+    // Text editing ops
+    {
+        std::string text = "hello world";
+        TextEdit edit;
+        setEnd(edit, text);
+        check(edit.caret == text.size() && edit.anchor == text.size(), "textedit setEnd");
+        moveWordLeft(text, edit, false);
+        check(text.substr(edit.caret) == "world", "textedit wordLeft");
+        check(insertText(text, edit, "there"), "textedit insert returns change");
+        check(text == "hello thereworld", "textedit insert at caret");
+        check(backspace(text, edit) && text == "hello therworld", "textedit backspace");
+        selectAll(text, edit);
+        check(selectedText(text, edit) == text, "textedit selectAll + selectedText");
+        check(insertText(text, edit, "new"), "textedit replace selection");
+        check(text == "new" && edit.caret == 3 && !hasSelection(edit), "textedit replace result");
+        check(deleteWordLeft(text, edit) && text.empty(), "textedit deleteWordLeft to empty");
+        check(!backspace(text, edit), "textedit backspace on empty is no-op");
+    }
+    {
+        // UTF-8: e-acute (2 bytes) and emoji (4 bytes) move/erase as single codepoints
+        std::string text = "caf\xC3\xA9 \xF0\x9F\x8E\xB5x";  // café 🎵x
+        TextEdit edit;
+        setEnd(edit, text);
+        check(backspace(text, edit) && text == "caf\xC3\xA9 \xF0\x9F\x8E\xB5", "textedit utf8 backspace ascii");
+        check(backspace(text, edit) && text == "caf\xC3\xA9 ", "textedit utf8 backspace emoji");
+        check(backspace(text, edit) && text == "caf\xC3\xA9", "textedit utf8 backspace space");
+        check(backspace(text, edit) && text == "caf", "textedit utf8 backspace accented char");
+    }
+    {
+        // URL word stops: punctuation classes break words
+        std::string text = "https://example.com/song.mp3";
+        TextEdit edit;
+        setEnd(edit, text);
+        check(deleteWordLeft(text, edit) && text == "https://example.com/song.", "textedit url deleteWordLeft ext");
+        check(deleteWordLeft(text, edit) && text == "https://example.com/song", "textedit url deleteWordLeft dot");
+        check(deleteWordLeft(text, edit) && text == "https://example.com/", "textedit url deleteWordLeft stem");
+        TextEdit fromStart;
+        fromStart.caret = fromStart.anchor = 0;
+        moveWordRight(text, fromStart, false);
+        check(text.substr(0, fromStart.caret) == "https", "textedit url wordRight");
+        moveRight(text, fromStart, true);
+        check(hasSelection(fromStart), "textedit shift+right extends selection");
+        moveLeft(text, fromStart, false);
+        check(!hasSelection(fromStart) && fromStart.caret == 5, "textedit left collapses selection to begin");
+    }
 
     const auto plSongs = extractPlaylistSongs(playlistBrowseFixture());
     check(plSongs.size() == 1 && plSongs[0].title == "Nightcall" && plSongs[0].videoId == "MV_3Dpw-BRY",

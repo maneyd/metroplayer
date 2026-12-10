@@ -37,19 +37,12 @@ bool pointInRect(int x, int y, const SDL_Rect& r) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
 
-void popUtf8Char(std::string& s) {
-    if (s.empty()) return;
-    while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) {
-        s.pop_back();
-    }
-    if (!s.empty()) s.pop_back();
-}
-
 std::string sanitizePaste(const char* text) {
     if (!text) return {};
     std::string out;
     for (const char* p = text; *p != '\0'; ++p) {
-        if (*p == '\r' || *p == '\n') continue;
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c < 0x20) continue;  // single-line fields: drop CR/LF/tab and other controls
         out.push_back(*p);
     }
     return out;
@@ -310,12 +303,14 @@ int main(int argc, char** argv) {
 
         SDL_Window* window = SDL_CreateWindow("Omnitrix Player",
                                               SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                              initW, initH, SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
+                                              initW, initH, SDL_WINDOW_SHOWN);
         if (!window) {
             std::cerr << "CreateWindow failed: " << SDL_GetError() << "\n";
             SDL_Quit();
             return 1;
         }
+        SDL_SetWindowMinimumSize(window, initW, initH);
+        SDL_SetWindowMaximumSize(window, initW, initH);
         applyWindowIcon(window);
         placeFullWindow(window, initW, initH, windowAlign);
 
@@ -465,14 +460,6 @@ int main(int argc, char** argv) {
             }
             const Uint32 now = SDL_GetTicks();
 
-            if (now - state.lastBlinkMs > 500) {
-                state.cursorVisible = !state.cursorVisible;
-                state.lastBlinkMs = now;
-                if (state.searchFocused || isTextModal(state.modal)) {
-                    needsRender = true;
-                }
-            }
-
             // Demo playback clock advance
             if (state.demoMode && state.status.playing && now - lastDemoTickMs >= 1000) {
                 lastDemoTickMs = now;
@@ -583,18 +570,37 @@ int main(int argc, char** argv) {
                 needsRender = true;
             }
 
-            // Poll Playlist Import future
+            // Poll Playlist Import / single-song resolve future
             if (state.modalImporting && state.importFuture.valid() &&
                 state.importFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 auto res = state.importFuture.get();
                 state.modalImporting = false;
                 needsRender = true;
-                if (res.first) {
+                if (res.ok && res.isTrack) {
+                    // Single song resolved: show it as the top Search result (no autoplay)
+                    const std::string query = res.track.title.empty() ? res.track.videoId : res.track.title;
+                    state.modal = ModalKind::None;
+                    SDL_StopTextInput();
+                    if (!state.demoMode) {
+                        state.catalogTracks = controller.catalog();
+                        state.lastLibraryRevision = controller.libraryRevision();
+                    }
+                    state.searchCombined.reset();
+                    state.searchPinnedTrack = res.track;
+                    state.searchPinnedQuery = query;
+                    state.navigateTo(Page::Search);
+                    state.searchQuery = query;
+                    setEnd(state.searchEdit, state.searchQuery);
+                    state.searchTextScrollPx = 0.0f;
+                    state.searchTab = SearchTab::Songs;
+                    state.searchScroll = 0.0f;
+                    if (state.searchService) state.searchService->submit(query);
+                } else if (res.ok) {
                     state.playlists = controller.playlists();
                     state.modal = ModalKind::None;
                     SDL_StopTextInput();
                 } else {
-                    state.modalError = res.second.empty() ? "Failed to import playlist" : res.second;
+                    state.modalError = res.message.empty() ? "Failed to import" : res.message;
                 }
             }
 
@@ -685,17 +691,25 @@ int main(int argc, char** argv) {
                 appliedWindowMode = windowMode;
                 needsRender = true;
                 if (windowMode == 3) {
+                    SDL_SetWindowMinimumSize(window, 0, 0);
+                    SDL_SetWindowMaximumSize(window, 0, 0);
                     SDL_SetWindowResizable(window, SDL_FALSE);
                     SDL_SetWindowBordered(window, SDL_FALSE);
                     SDL_SetWindowAlwaysOnTop(window, SDL_TRUE);
                     SDL_SetWindowSize(window, kMiniWidth, kMiniHeight);
+                    SDL_SetWindowMinimumSize(window, kMiniWidth, kMiniHeight);
+                    SDL_SetWindowMaximumSize(window, kMiniWidth, kMiniHeight);
                     placeMiniWindow(window);
                     SDL_ShowWindow(window);
                 } else {
+                    SDL_SetWindowMinimumSize(window, 0, 0);
+                    SDL_SetWindowMaximumSize(window, 0, 0);
                     SDL_SetWindowAlwaysOnTop(window, SDL_FALSE);
                     SDL_SetWindowBordered(window, SDL_TRUE);
-                    SDL_SetWindowResizable(window, SDL_TRUE);
+                    SDL_SetWindowResizable(window, SDL_FALSE);
                     SDL_SetWindowSize(window, initW, initH);
+                    SDL_SetWindowMinimumSize(window, initW, initH);
+                    SDL_SetWindowMaximumSize(window, initW, initH);
                     placeFullWindow(window, initW, initH, windowAlign);
                     SDL_ShowWindow(window);
                 }
@@ -979,15 +993,16 @@ int main(int argc, char** argv) {
 
                     case SDL_TEXTINPUT: {
                         if (isTextModal(state.modal)) {
-                            if (!state.modalImporting) {
-                                state.modalInput += event.text.text;
+                            if (!state.modalImporting &&
+                                insertText(state.modalInput, state.modalEdit, event.text.text)) {
                                 state.modalError.clear();
                             }
                         } else if (state.currentPage == Page::Search && state.searchFocused) {
-                            state.searchQuery += event.text.text;
-                            state.searchTab = SearchTab::Songs;
-                            state.searchScroll = 0.0f;
-                            searchService.onQueryChange(state.searchQuery);
+                            if (insertText(state.searchQuery, state.searchEdit, event.text.text)) {
+                                state.searchTab = SearchTab::Songs;
+                                state.searchScroll = 0.0f;
+                                searchService.onQueryChange(state.searchQuery);
+                            }
                         }
                         break;
                     }
@@ -996,49 +1011,107 @@ int main(int argc, char** argv) {
                         const SDL_Keycode key = event.key.keysym.sym;
                         const SDL_Keymod mod = SDL_GetModState();
                         const bool ctrl = (mod & KMOD_CTRL) != 0;
+                        const bool shift = (mod & KMOD_SHIFT) != 0;
+                        const bool repeat = event.key.repeat != 0;
 
                         if (userInputActive) {
-                            if (ctrl && key == SDLK_v) {
-                                char* clip = SDL_GetClipboardText();
-                                const std::string pasted = sanitizePaste(clip);
-                                SDL_free(clip);
-                                if (!pasted.empty()) {
-                                    if (isTextModal(state.modal)) {
-                                        if (!state.modalImporting) state.modalInput += pasted;
-                                    } else if (state.currentPage == Page::Search) {
-                                        state.searchQuery += pasted;
-                                        state.searchTab = SearchTab::Songs;
-                                        searchService.onQueryChange(state.searchQuery);
-                                    }
-                                }
-                                break;
-                            }
-                            if (ctrl && key == SDLK_u) {
-                                if (isTextModal(state.modal)) {
-                                    if (!state.modalImporting) state.modalInput.clear();
-                                } else if (state.currentPage == Page::Search) {
-                                    state.searchQuery.clear();
-                                    searchService.clear();
-                                }
-                                break;
-                            }
-                            if (key == SDLK_BACKSPACE) {
-                                if (isTextModal(state.modal)) {
-                                    if (!state.modalImporting) popUtf8Char(state.modalInput);
-                                } else if (state.currentPage == Page::Search) {
-                                    popUtf8Char(state.searchQuery);
+                            const bool modalField = isTextModal(state.modal);
+                            const bool searchField = !modalField && state.currentPage == Page::Search && state.searchFocused;
+                            std::string* fieldText = modalField ? &state.modalInput
+                                                                  : (searchField ? &state.searchQuery : nullptr);
+                            TextEdit* fieldEdit = modalField ? &state.modalEdit
+                                                               : (searchField ? &state.searchEdit : nullptr);
+                            const bool locked = modalField && state.modalImporting;
+                            auto notifyTextChanged = [&]() {
+                                if (modalField) {
+                                    state.modalError.clear();
+                                } else if (searchField) {
+                                    state.searchTab = SearchTab::Songs;
+                                    state.searchScroll = 0.0f;
                                     searchService.onQueryChange(state.searchQuery);
                                 }
-                                break;
+                            };
+
+                            if (fieldText != nullptr && !locked) {
+                                std::string& text = *fieldText;
+                                TextEdit& edit = *fieldEdit;
+                                if (ctrl && !repeat && key == SDLK_v) {
+                                    char* clip = SDL_GetClipboardText();
+                                    const std::string pasted = sanitizePaste(clip);
+                                    SDL_free(clip);
+                                    if (!pasted.empty() && insertText(text, edit, pasted)) notifyTextChanged();
+                                    break;
+                                }
+                                if (ctrl && !repeat && key == SDLK_c) {
+                                    if (hasSelection(edit)) SDL_SetClipboardText(selectedText(text, edit).c_str());
+                                    break;
+                                }
+                                if (ctrl && !repeat && key == SDLK_x) {
+                                    if (hasSelection(edit)) {
+                                        SDL_SetClipboardText(selectedText(text, edit).c_str());
+                                        if (eraseSelection(text, edit)) notifyTextChanged();
+                                    }
+                                    break;
+                                }
+                                if (ctrl && !repeat && key == SDLK_a) {
+                                    selectAll(text, edit);
+                                    break;
+                                }
+                                if (ctrl && !repeat && key == SDLK_u) {
+                                    if (clearAll(text, edit)) notifyTextChanged();
+                                    if (searchField) searchService.clear();
+                                    break;
+                                }
+                                if (ctrl && key == SDLK_LEFT) {
+                                    moveWordLeft(text, edit, shift);
+                                    break;
+                                }
+                                if (ctrl && key == SDLK_RIGHT) {
+                                    moveWordRight(text, edit, shift);
+                                    break;
+                                }
+                                if (ctrl && key == SDLK_BACKSPACE) {
+                                    if (deleteWordLeft(text, edit)) notifyTextChanged();
+                                    break;
+                                }
+                                if (ctrl && key == SDLK_DELETE) {
+                                    if (deleteWordRight(text, edit)) notifyTextChanged();
+                                    break;
+                                }
+                                if (key == SDLK_LEFT) {
+                                    moveLeft(text, edit, shift);
+                                    break;
+                                }
+                                if (key == SDLK_RIGHT) {
+                                    moveRight(text, edit, shift);
+                                    break;
+                                }
+                                if (key == SDLK_HOME) {
+                                    moveHome(edit, shift);
+                                    break;
+                                }
+                                if (key == SDLK_END) {
+                                    moveEnd(text, edit, shift);
+                                    break;
+                                }
+                                if (key == SDLK_BACKSPACE) {
+                                    if (backspace(text, edit)) notifyTextChanged();
+                                    break;
+                                }
+                                if (key == SDLK_DELETE) {
+                                    if (deleteForward(text, edit)) notifyTextChanged();
+                                    break;
+                                }
                             }
                             if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+                                if (repeat) break;
                                 if (state.modal == ModalKind::NewPlaylist) {
                                     if (!state.modalInput.empty()) {
                                         if (!state.demoMode) controller.createPlaylist(state.modalInput);
                                         state.modal = ModalKind::None;
                                     }
                                 } else if (state.modal == ModalKind::ImportUrl && !state.modalImporting) {
-                                    if (!state.modalInput.empty()) startPlaylistImport(controller, state, state.modalInput);
+                                    if (!state.modalInput.empty()) startUrlImport(controller, state, state.modalInput);
                                 } else if (state.currentPage == Page::Search && !state.searchQuery.empty()) {
                                     state.searchTab = SearchTab::Songs;
                                     searchService.submit(state.searchQuery);

@@ -9,12 +9,14 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "domain/models.hpp"
 #include "search/search_service.hpp"
+#include "ui/text_edit.hpp"
 
 namespace resona::ui::metro {
 
@@ -73,6 +75,14 @@ struct ScrollZone {
     float maxOffset = 0.0f;
 };
 
+// Result of the async Import URL operation (playlist import or single-song resolve)
+struct UrlImportOutcome {
+    bool ok = false;
+    bool isTrack = false;  // true: single song resolved; false: playlist imported
+    std::string message;   // error text, or playlist name on playlist success
+    Track track;           // valid when ok && isTrack
+};
+
 struct MetroUiState {
     Page currentPage = Page::Start;
     Page backTarget = Page::Start;
@@ -103,9 +113,14 @@ struct MetroUiState {
 
     // Search screen state
     std::string searchQuery;
+    TextEdit searchEdit;
+    float searchTextScrollPx = 0.0f;
     SearchTab searchTab = SearchTab::Songs;
     bool searchFocused = false;
     resona::search::SearchService* searchService = nullptr;
+    // Track resolved from an imported single-song URL, pinned first in results for its query
+    std::optional<Track> searchPinnedTrack;
+    std::string searchPinnedQuery;
 
     // Cached search results/layout; rebuilt only when the inputs change
     std::shared_ptr<const std::vector<Track>> searchCombined;
@@ -172,10 +187,12 @@ struct MetroUiState {
     // Modal state
     ModalKind modal = ModalKind::None;
     std::string modalInput;
+    TextEdit modalEdit;
+    float modalTextScrollPx = 0.0f;
     std::string modalTargetTrackId;
     bool modalImporting = false;
     std::string modalError;
-    std::future<std::pair<bool, std::string>> importFuture;
+    std::future<UrlImportOutcome> importFuture;
 
     // Window & Mini-player state
     bool isMiniPlayer = false;
@@ -211,9 +228,6 @@ struct MetroUiState {
     SDL_Rect miniSwipeRect{};
     SDL_Rect miniPopupSeekRect{};
 
-    // Cursor blink for inputs
-    Uint32 lastBlinkMs = 0;
-    bool cursorVisible = true;
     Uint32 lastSyncMs = 0;
     Uint32 lastLibrarySyncMs = 0;
     uint64_t lastLibraryRevision = 0;

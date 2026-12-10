@@ -24,7 +24,7 @@ void startHomeFeedRefresh(PlayerController& controller, MetroUiState& state, boo
 void startLocalScan(PlayerController& controller, MetroUiState& state);
 void startDownloadWithProgress(PlayerController& controller, MetroUiState& state, const Track& track);
 void ensureLyricsLoaded(PlayerController& controller, MetroUiState& state, const Track& track);
-void startPlaylistImport(PlayerController& controller, MetroUiState& state, const std::string& url);
+void startUrlImport(PlayerController& controller, MetroUiState& state, const std::string& url);
 
 // Open context blade / modals
 void openTrackContextBlade(MetroUiState& state, const Track& track, ContextMode mode,
