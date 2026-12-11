@@ -3,6 +3,9 @@
 #include <gtk/gtk.h>
 #include <gtk/deprecated/gtkstatusicon.h>
 
+// shortcut: GtkStatusIcon deprecated in GTK3.24/removed in GTK4, upgrade when porting to GTK4/AyatanaAppIndicator
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
 #include <atomic>
 #include <thread>
 #include <utility>

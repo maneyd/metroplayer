@@ -6,7 +6,7 @@
 sudo apt install build-essential cmake pkg-config \
   libsdl2-dev libgtk-3-dev libx11-dev \
   libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
-  libpulse-dev libtag1-dev libcurl4-openssl-dev \
+  libpulse-dev libtag1-dev libcurl4-openssl-dev nlohmann-json3-dev \
   libpango1.0-dev libcairo2-dev libfontconfig1-dev
 ```
 
