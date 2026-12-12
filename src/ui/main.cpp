@@ -377,7 +377,7 @@ int main(int argc, char** argv) {
             state.playlists = controller.playlists();
             state.downloads = controller.downloads();
             state.searchHistory = controller.searchHistory();
-            state.status = controller.status();
+            state.setStatus(controller.status());
             state.lastLibraryRevision = controller.libraryRevision();
             state.lastLibrarySyncMs = SDL_GetTicks();
             if (state.localTracks.empty()) startLocalScan(controller, state);
@@ -477,7 +477,7 @@ int main(int argc, char** argv) {
                 } catch (const std::exception& err) {
                     std::cerr << "Startup playback error: " << err.what() << "\n";
                 }
-                state.status = controller.status();
+                state.setStatus(controller.status());
                 needsRender = true;
                 if (screenshotPath.empty() && !state.feedLoading && state.feed.curated.empty()) {
                     startHomeFeedRefresh(controller, state, false);
@@ -494,11 +494,11 @@ int main(int argc, char** argv) {
                 const int64_t prevPosition = state.status.positionMs;
                 const size_t prevQueueSize = state.status.queue.size();
                 const size_t prevQueueIndex = state.status.queueIndex;
-                state.status = controller.status();
+                state.setStatus(controller.status());
                 if (pendingStartPause && state.status.hasCurrent && state.status.playing) {
                     controller.pause();
                     controller.seek(0);
-                    state.status = controller.status();
+                    state.setStatus(controller.status());
                     pendingStartPause = false;
                 }
                 if (state.status.playing || state.status.playing != prevPlaying ||

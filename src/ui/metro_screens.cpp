@@ -2655,7 +2655,7 @@ void playTrackAction(PlayerController& controller, MetroUiState& state, const Tr
         if (fromSearch) controller.playFromSearch(track, context);
         else if (!context.empty()) controller.playInContext(track, context);
         else controller.play(track);
-        state.status = controller.status();
+        state.setStatus(controller.status());
     }
     if (state.showLyrics) {
         ensureLyricsLoaded(controller, state, track);
@@ -2707,7 +2707,7 @@ void playTrackListAction(PlayerController& controller, MetroUiState& state,
         state.status.shuffle = shuffleMode;
     } else {
         controller.playList(tracks, shuffleMode);
-        state.status = controller.status();
+        state.setStatus(controller.status());
     }
     state.navigateTo(Page::NowPlaying);
 }

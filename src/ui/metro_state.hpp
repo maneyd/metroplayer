@@ -138,6 +138,20 @@ struct MetroUiState {
 
     // Library snapshots synced from PlayerController
     PlayerSnapshot status;
+    // Guards publication of `status`: writers must go through setStatus()
+    // (whole-snapshot assignment under lock) so the struct can never be torn
+    // mid-render if a background poller is added later. Render-side reads of
+    // the field stay on the UI thread, which owns this state.
+    mutable std::mutex statusMutex;
+
+    void setStatus(PlayerSnapshot snap) {
+        std::lock_guard<std::mutex> lock(statusMutex);
+        status = std::move(snap);
+    }
+    PlayerSnapshot statusSnapshot() const {
+        std::lock_guard<std::mutex> lock(statusMutex);
+        return status;
+    }
     std::vector<Track> localTracks;
     std::vector<Track> catalogTracks;
     std::vector<Track> likedTracks;

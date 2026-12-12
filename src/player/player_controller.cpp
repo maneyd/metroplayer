@@ -338,19 +338,29 @@ void PlayerController::playNext(const Track& track) {
         if (queue_.empty()) {
             queue_.push_back(track);
             index_ = 0;
+            loopStart_ = 0;
             shouldStart = true;
         } else {
             const std::string currentId = index_ < queue_.size() ? queue_[index_].id : std::string{};
-            if (currentId == track.id) return;
+            if (!currentId.empty() && currentId == track.id) return;
             queue_.erase(std::remove_if(queue_.begin(), queue_.end(), [&](const Track& t) {
                 return t.id == track.id;
             }), queue_.end());
-            for (size_t i = 0; i < queue_.size(); ++i) {
-                if (queue_[i].id == currentId) {
-                    index_ = i;
-                    break;
+            // Re-anchor index_ on the current track after the erase shrank the
+            // queue; guard against a stale/out-of-range index when the current
+            // track is gone (e.g. an empty queue position at the tail).
+            bool anchored = false;
+            if (!currentId.empty()) {
+                for (size_t i = 0; i < queue_.size(); ++i) {
+                    if (queue_[i].id == currentId) {
+                        index_ = i;
+                        anchored = true;
+                        break;
+                    }
                 }
             }
+            if (!anchored) index_ = 0;
+            if (index_ >= queue_.size()) index_ = 0;
             const size_t insertAt = std::min(index_ + 1, queue_.size());
             queue_.insert(queue_.begin() + static_cast<std::ptrdiff_t>(insertAt), track);
         }
@@ -736,9 +746,12 @@ std::string PlayerController::download(const std::string& id, std::function<void
     } catch (...) {
     }
 
-    // Rescan musicDir so /MUSIC stays up to date
+    // Re-index just the downloaded file so the /MUSIC list stays up to date
+    // without rescanning the whole music directory on every download.
+    // LocalScanner::scan() merges the new file into the existing index and
+    // keeps every other still-existing track.
     try {
-        scanner_.scan({paths_.musicDir()});
+        scanner_.scan({destination});
     } catch (...) {
     }
 
@@ -1000,17 +1013,38 @@ void PlayerController::startCurrent() {
     const size_t generation = ++playGeneration_;
 
     schedule([this, track, excluded, generation] {
-        auto finish = [this, track, generation] {
-            if (generation != playGeneration_.load(std::memory_order_relaxed)) return;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                if (pending_.id == track.id) pending_ = {};
-            }
+        // Always clear this track's pending marker (id-matched) so a superseded
+        // or failed play attempt can never strand the UI in the buffering state
+        // (which would make togglePause() a permanent no-op). A newer
+        // startCurrent() overwrites pending_ with its own track first, so the
+        // id match protects against clearing the wrong track's marker.
+        auto clearPending = [this, &track] {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            if (pending_.id == track.id) pending_ = {};
+        };
+        auto stale = [this, generation] {
+            return generation != playGeneration_.load(std::memory_order_relaxed);
+        };
+        auto finish = [this, &clearPending, &stale] {
+            clearPending();
+            if (stale()) return;
             prefetchNextStream();
         };
 
         if (track.source != TrackSource::YouTube) {
-            engine_.play(track);
+            try {
+                engine_.play(track);
+            } catch (const std::exception& error) {
+                clearPending();
+                if (!stale()) {
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        lastError_ = error.what();
+                    }
+                    engine_.reportError(error.what());
+                }
+                return;
+            }
             finish();
             store_.remember(track);
             store_.recordPlay(track);
@@ -1021,18 +1055,36 @@ void PlayerController::startCurrent() {
             Track local = track;
             local.source = TrackSource::Local;
             local.location = downloaded->path;
-            engine_.play(local);
+            try {
+                engine_.play(local);
+            } catch (const std::exception& error) {
+                clearPending();
+                if (!stale()) {
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        lastError_ = error.what();
+                    }
+                    engine_.reportError(error.what());
+                }
+                return;
+            }
             finish();
             store_.remember(track);
             store_.recordPlay(track);
             return;
         }
 
-        if (generation != playGeneration_.load(std::memory_order_relaxed)) return;
+        if (stale()) {
+            clearPending();
+            return;
+        }
         store_.remember(track);
         try {
             const auto stream = resolveStream(track, excluded);
-            if (generation != playGeneration_.load(std::memory_order_relaxed)) return;
+            if (stale()) {
+                clearPending();
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 currentStream_ = stream;
@@ -1041,10 +1093,10 @@ void PlayerController::startCurrent() {
             finish();
             store_.recordPlay(track);
         } catch (const std::exception& error) {
-            if (generation != playGeneration_.load(std::memory_order_relaxed)) return;
+            clearPending();
+            if (stale()) return;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
-                if (pending_.id == track.id) pending_ = {};
                 lastError_ = error.what();
             }
             engine_.reportError(error.what());
@@ -1077,14 +1129,25 @@ void PlayerController::handleError(const std::string& message) {
     if (current.source != TrackSource::YouTube || stream.clientName.empty() || attempts >= 4) return;
     if (retryScheduled_.exchange(true)) return;
     schedule([this, stream] {
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            excludedClients_.insert(stream.clientName);
-            ++retries_;
+        // The retry flag must be released on every path out of this task. A
+        // refreshVisitor() exception previously stranded it set, permanently
+        // disabling the YouTube error-retry mechanism for the session.
+        try {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                excludedClients_.insert(stream.clientName);
+                ++retries_;
+            }
+            extractor_.refreshVisitor();
+        } catch (...) {
+            // The retry still proceeds below; only the visitor refresh failed.
         }
-        extractor_.refreshVisitor();
-        retryScheduled_.store(false);
-        startCurrent();
+        retryScheduled_.store(false, std::memory_order_release);
+        try {
+            startCurrent();
+        } catch (...) {
+            // Swallowed: the engine error callback drives any further retries.
+        }
     });
 }
 

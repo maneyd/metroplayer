@@ -97,6 +97,7 @@ LibraryStore::LibraryStore(const Paths& paths)
     : catalog_(paths.dataDir() / "catalog.json"),
       likes_(paths.dataDir() / "liked_songs.json"),
       history_(paths.dataDir() / "play_history.json"),
+      playCounts_(paths.dataDir() / "play_counts.json"),
       searchHistory_(paths.dataDir() / "search_history.json"),
       playlists_(paths.dataDir() / "user_playlists.json"),
       downloads_(paths.dataDir() / "downloaded_songs.json"),
@@ -195,14 +196,28 @@ std::vector<Track> LibraryStore::liked() const {
 }
 
 void LibraryStore::recordPlay(const Track& track) {
+    // Lifetime play totals live in play_counts.json so that evicting a track
+    // from the 100-entry recency history no longer resets its count to 1 the
+    // next time it is played. The history entry still carries the running
+    // total for display, and legacy installs (no counts file yet) seed their
+    // totals from the existing history entry counts.
+    auto counts = playCounts_.load(nlohmann::json::object());
+    if (!counts.is_object()) counts = nlohmann::json::object();
     auto entries = history_.load();
     if (!entries.is_array()) entries = nlohmann::json::array();
-    nlohmann::json updated = {{"trackId", track.id}, {"playedAt", nowIso()}, {"count", 1}};
+    int64_t prior = 0;
+    if (counts.contains(track.id) && counts[track.id].is_number()) {
+        prior = counts[track.id].get<int64_t>();
+    }
     for (const auto& entry : entries) {
         if (getString(entry, "trackId") != track.id) continue;
-        updated["count"] = getInt(entry, "count") + 1;
+        prior = std::max(prior, getInt(entry, "count"));
         break;
     }
+    const int64_t total = prior + 1;
+    counts[track.id] = total;
+    playCounts_.save(counts);
+    nlohmann::json updated = {{"trackId", track.id}, {"playedAt", nowIso()}, {"count", total}};
     entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const nlohmann::json& entry) {
         return getString(entry, "trackId") == track.id;
     }), entries.end());
@@ -224,24 +239,37 @@ std::vector<PlayHistoryEntry> LibraryStore::history() const {
 
 std::unordered_map<std::string, int> LibraryStore::playCounts() const {
     std::unordered_map<std::string, int> counts;
+    const auto archived = playCounts_.load(nlohmann::json::object());
+    if (archived.is_object()) {
+        for (const auto& [id, value] : archived.items()) {
+            if (value.is_number()) counts[id] = static_cast<int>(value.get<int64_t>());
+        }
+    }
+    // Overlay the live recency history (covers legacy installs that predate
+    // play_counts.json, and keeps totals correct if either file drifts),
+    // keeping the larger total per track.
     for (const auto& entry : history()) {
-        counts[entry.trackId] = entry.count;
+        counts[entry.trackId] = std::max(counts[entry.trackId], entry.count);
     }
     return counts;
 }
 
 void LibraryStore::removePlayHistory(const std::string& trackId) {
     auto entries = history_.load();
-    if (!entries.is_array()) return;
-    entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const nlohmann::json& entry) {
-        return getString(entry, "trackId") == trackId;
-    }), entries.end());
-    history_.save(entries);
+    if (entries.is_array()) {
+        entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const nlohmann::json& entry) {
+            return getString(entry, "trackId") == trackId;
+        }), entries.end());
+        history_.save(entries);
+    }
+    auto counts = playCounts_.load(nlohmann::json::object());
+    if (counts.is_object() && counts.erase(trackId) > 0) playCounts_.save(counts);
     revision_.fetch_add(1, std::memory_order_release);
 }
 
 void LibraryStore::clearPlayHistory() {
     history_.save(nlohmann::json::array());
+    playCounts_.save(nlohmann::json::object());
     revision_.fetch_add(1, std::memory_order_release);
 }
 
@@ -349,14 +377,27 @@ void LibraryStore::deletePlaylist(const std::string& playlistId) {
 
 std::vector<DownloadedSong> LibraryStore::downloads() const {
     std::vector<DownloadedSong> result;
-    const auto values = downloads_.load();
+    auto values = downloads_.load();
     if (!values.is_array()) return result;
+    nlohmann::json kept = nlohmann::json::array();
+    bool pruned = false;
     for (const auto& value : values) {
         const std::string path = getString(value, "path");
         std::error_code ec;
-        if (!path.empty() && !std::filesystem::exists(path, ec)) continue;
+        if (!path.empty() && !std::filesystem::exists(path, ec)) {
+            // The file vanished (deleted/moved externally). Drop the stale
+            // record from storage as well as from the result so the JSON does
+            // not accumulate dead download entries forever.
+            pruned = true;
+            continue;
+        }
+        kept.push_back(value);
         result.push_back({getString(value, "id"), path, getString(value, "title"),
                           getString(value, "artist"), getInt(value, "durationMs")});
+    }
+    if (pruned) {
+        downloads_.save(kept);
+        revision_.fetch_add(1, std::memory_order_release);
     }
     return result;
 }

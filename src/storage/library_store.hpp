@@ -66,6 +66,7 @@ private:
     JsonFile catalog_;
     JsonFile likes_;
     JsonFile history_;
+    JsonFile playCounts_;
     JsonFile searchHistory_;
     JsonFile playlists_;
     JsonFile downloads_;
@@ -78,7 +79,7 @@ private:
     mutable std::vector<Track> catalogTracksCache_;
     mutable bool catalogTracksLoaded_ = false;
     mutable bool catalogDirty_ = false;
-    std::atomic<uint64_t> revision_{0};
+    mutable std::atomic<uint64_t> revision_{0};
 
     mutable std::mutex lyricsMutex_;
     mutable nlohmann::json lyricsData_ = nlohmann::json::object();
