@@ -69,9 +69,9 @@ const ScrollZone* findScrollZone(const std::vector<ScrollZone>& zones, int x, in
     return nullptr;
 }
 
-void computeInitialWindowSize(int& outW, int& outH) {
+void computeInitialWindowSize(int display, int& outW, int& outH) {
     SDL_Rect usable{0, 0, 1280, 900};
-    if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.h > 200) {
+    if (SDL_GetDisplayUsableBounds(display, &usable) == 0 && usable.h > 200) {
         const int maxH = usable.h - 48;
         if (maxH < kCanvasHeight) {
             outH = maxH;
@@ -114,6 +114,17 @@ void placeFullWindow(SDL_Window* window, int w, int h, const std::string& align)
                             ? std::max(usable.x, centerX - w - kGap / 2)
                             : std::min(usable.x + usable.w - w, centerX + kGap / 2);
     SDL_SetWindowPosition(window, targetX, targetY);
+}
+
+// SDL rejects non-positive size limits, so clearing min/max with (0, 0) is a
+// no-op. Drop the minimum first (always valid), then set max, then min again;
+// SDL only shrinks to a new max but grows to a new min, so this order works
+// for both growing (mini -> full) and shrinking (full -> mini).
+void applyFixedWindowSize(SDL_Window* window, int w, int h) {
+    SDL_SetWindowMinimumSize(window, 1, 1);
+    SDL_SetWindowMaximumSize(window, w, h);
+    SDL_SetWindowMinimumSize(window, w, h);
+    SDL_SetWindowSize(window, w, h);
 }
 
 void applyWindowIcon(SDL_Window* window) {
@@ -299,7 +310,6 @@ int main(int argc, char** argv) {
 
         int initW = kCanvasWidth;
         int initH = kCanvasHeight;
-        computeInitialWindowSize(initW, initH);
 
         SDL_Window* window = SDL_CreateWindow("Omnitrix Player",
                                               SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
@@ -309,6 +319,10 @@ int main(int argc, char** argv) {
             SDL_Quit();
             return 1;
         }
+        int display = SDL_GetWindowDisplayIndex(window);
+        if (display < 0) display = 0;
+        computeInitialWindowSize(display, initW, initH);
+        SDL_SetWindowSize(window, initW, initH);
         SDL_SetWindowMinimumSize(window, initW, initH);
         SDL_SetWindowMaximumSize(window, initW, initH);
         applyWindowIcon(window);
@@ -445,6 +459,8 @@ int main(int argc, char** argv) {
         SDL_Texture* tiltTarget = nullptr;
         bool running = true;
         int appliedWindowMode = -1;
+        int fullModeW = initW;
+        int fullModeH = initH;
         bool userInputActive = false;
         bool windowFocused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
         bool windowMinimized = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0;
@@ -691,26 +707,22 @@ int main(int argc, char** argv) {
                 appliedWindowMode = windowMode;
                 needsRender = true;
                 if (windowMode == 3) {
-                    SDL_SetWindowMinimumSize(window, 0, 0);
-                    SDL_SetWindowMaximumSize(window, 0, 0);
+                    int preW = initW, preH = initH;
+                    SDL_GetWindowSize(window, &preW, &preH);
+                    fullModeW = preW;
+                    fullModeH = preH;
+                    applyFixedWindowSize(window, kMiniWidth, kMiniHeight);
                     SDL_SetWindowResizable(window, SDL_FALSE);
                     SDL_SetWindowBordered(window, SDL_FALSE);
                     SDL_SetWindowAlwaysOnTop(window, SDL_TRUE);
-                    SDL_SetWindowSize(window, kMiniWidth, kMiniHeight);
-                    SDL_SetWindowMinimumSize(window, kMiniWidth, kMiniHeight);
-                    SDL_SetWindowMaximumSize(window, kMiniWidth, kMiniHeight);
                     placeMiniWindow(window);
                     SDL_ShowWindow(window);
                 } else {
-                    SDL_SetWindowMinimumSize(window, 0, 0);
-                    SDL_SetWindowMaximumSize(window, 0, 0);
                     SDL_SetWindowAlwaysOnTop(window, SDL_FALSE);
                     SDL_SetWindowBordered(window, SDL_TRUE);
                     SDL_SetWindowResizable(window, SDL_FALSE);
-                    SDL_SetWindowSize(window, initW, initH);
-                    SDL_SetWindowMinimumSize(window, initW, initH);
-                    SDL_SetWindowMaximumSize(window, initW, initH);
-                    placeFullWindow(window, initW, initH, windowAlign);
+                    applyFixedWindowSize(window, fullModeW, fullModeH);
+                    placeFullWindow(window, fullModeW, fullModeH, windowAlign);
                     SDL_ShowWindow(window);
                 }
             }
